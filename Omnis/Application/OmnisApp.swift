@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var presenter: SurfacePresenter?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before anything is read: bring over what the sandboxed app kept in its container.
+        StorageMigration.run()
         let state = AppState()
         let presenter = SurfacePresenter { RootView(state: state) }
         self.presenter = presenter
