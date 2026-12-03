@@ -30,7 +30,10 @@ private struct ElementInfo {
     var label: String?
     var value: String?
     var placeholder: String?
+    /// The tooltip, which is often the only name an icon button has.
+    var help: String?
     var enabled: Bool
+    var selected: Bool
     var children: [AXUIElement]
 }
 
@@ -103,7 +106,7 @@ final class AccessibilityReader {
         let appName = app.localizedName ?? String(localized: "the app")
 
         var lines: [String] = []
-        var walk = Walk()
+        var walk = Walk(focused: Self.element(root, "AXFocusedUIElement"))
         // An open menu (a context or pop-up menu) is what the user would act on next.
         for child in Self.children(of: root) where Self.string(child, "AXRole") == "AXMenu" {
             lines.append("Open menu:")
@@ -122,14 +125,19 @@ final class AccessibilityReader {
             .filter { !$0.isEmpty && $0 != title }
         var header = "\(appName), window \(title.map { "\"\($0)\"" } ?? "(untitled)")"
         if !others.isEmpty { header += "; other windows: " + others.prefix(5).map { "\"\($0)\"" }.joined(separator: ", ") }
+        // The menus to choose from with `menu`, so menu paths aren't guessed.
+        let menus = Self.menuBarTitles(root)
+        if !menus.isEmpty { header += "\nMenu bar: " + menus.joined(separator: ", ") }
 
         visit(window, depth: 0, into: &lines, walk: &walk)
-        if walk.truncated { lines.append("(more not shown)") }
+        if walk.truncated { lines.append("(more not shown; scroll to see more)") }
         if elements.isEmpty && lines.isEmpty { lines.append("(nothing readable in this window)") }
         return header + ":\n" + lines.joined(separator: "\n")
     }
 
     private struct Walk {
+        /// The element with keyboard focus, marked in the listing.
+        var focused: AXUIElement?
         var nodes = 0
         var texts = 0
         var truncated = false
@@ -140,14 +148,24 @@ final class AccessibilityReader {
         walk.nodes += 1
         guard let info = Self.info(of: element) else { return }
 
-        if let kind = Self.controlKinds[info.role] {
+        if let kind = Self.kind(of: element, info) {
             guard elements.count < maxControls else { walk.truncated = true; return }
             let number = elements.count + 1
-            var name = kind == "text field" && info.subrole == "AXSearchField" ? "search field" : kind
-            let label = info.role == "AXRow" ? rowLabel(element) : (info.title ?? info.label ?? info.placeholder)
-            if let label, !label.isEmpty { name += " \"\(Self.short(label))\"" }
+            var name = kind
+            let label = info.role == "AXRow"
+                ? rowLabel(element)
+                : Self.firstNonEmpty(info.title, info.label, info.placeholder, info.help, info.subrole.flatMap { Self.subroleNames[$0] })
+            if let label { name += " \"\(Self.short(label))\"" }
             var line = "[\(number)] \(name)"
-            if let value = info.value, !value.isEmpty, info.role != "AXRow" { line += " = \"\(Self.short(value))\"" }
+            if let value = info.value, !value.isEmpty, info.role != "AXRow" {
+                if Self.toggleRoles.contains(info.role) {
+                    line += value == "1" ? " (on)" : value == "0" ? " (off)" : " = \"\(Self.short(value))\""
+                } else {
+                    line += " = \"\(Self.short(value))\""
+                }
+            }
+            if info.selected { line += " (selected)" }
+            if let focused = walk.focused, CFEqual(focused, element) { line += " (focused)" }
             if !info.enabled { line += " (disabled)" }
             elements[number] = element
             names[number] = name
@@ -189,6 +207,45 @@ final class AccessibilityReader {
     ]
     /// Roles whose text is listed (unnumbered) for context.
     private static let textRoles: Set<String> = ["AXStaticText", "AXHeading"]
+    /// Roles whose value is on or off.
+    private static let toggleRoles: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch"]
+    /// Roles that are only controls when they take a press: clickable cards, icons and cells.
+    private static let pressableKinds: [String: String] = ["AXGroup": "item", "AXImage": "image", "AXCell": "cell"]
+    /// Names for unlabeled window buttons.
+    private static let subroleNames: [String: String] = [
+        "AXCloseButton": "close window", "AXMinimizeButton": "minimize", "AXZoomButton": "zoom",
+        "AXFullScreenButton": "full screen", "AXToolbarButton": "toolbar"
+    ]
+
+    /// What a numbered control is called ("button", "search field"), or nil for elements that
+    /// aren't controls.
+    private static func kind(of element: AXUIElement, _ info: ElementInfo) -> String? {
+        if let kind = controlKinds[info.role] {
+            return kind == "text field" && info.subrole == "AXSearchField" ? "search field" : kind
+        }
+        if info.role == "AXSwitch" { return "switch" }
+        // Only named ones, so the listing isn't filled with layout groups.
+        guard let kind = pressableKinds[info.role],
+              firstNonEmpty(info.title, info.label, info.help) != nil,
+              actions(of: element).contains("AXPress") else { return nil }
+        return kind
+    }
+
+    private static func actions(of element: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
+        return (names as? [String]) ?? []
+    }
+
+    private static func firstNonEmpty(_ candidates: String?...) -> String? {
+        candidates.lazy.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+    }
+
+    /// The menu bar's menus, after the Apple menu ("File", "Edit", "View"…).
+    private static func menuBarTitles(_ root: AXUIElement) -> [String] {
+        guard let bar = element(root, "AXMenuBar") else { return [] }
+        return children(of: bar).dropFirst().compactMap { string($0, "AXTitle") }.filter { !$0.isEmpty }
+    }
 
     // MARK: - Acting
 
@@ -207,39 +264,98 @@ final class AccessibilityReader {
         Self.click(at: CGPoint(x: frame.midX, y: frame.midY))
     }
 
-    /// Replaces a text field's contents with `text`. Falls back to typing it when the app
-    /// doesn't take the value directly.
-    func setText(_ number: Int, to text: String, in app: NSRunningApplication) throws {
+    /// Replaces a text field's contents with `text`. Web pages only notice real keystrokes, so
+    /// there (and wherever the app doesn't take the value directly) it's typed instead.
+    func setText(_ number: Int, to text: String, in app: NSRunningApplication) async throws {
         let element = try element(number)
-        AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue)
-        if AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFString) == .success,
+        let focused = AXUIElementSetAttributeValue(element, "AXFocused" as CFString, kCFBooleanTrue) == .success
+        if !Self.isInWebPage(element),
+           AXUIElementSetAttributeValue(element, "AXValue" as CFString, text as CFString) == .success,
            Self.string(element, "AXValue") == text {
             return
         }
-        // Select what's there and type over it.
+        // Focus it by clicking when Accessibility couldn't, then select what's there and type over it.
+        if !focused, let frame = Self.frame(of: element) {
+            Self.click(at: CGPoint(x: frame.midX, y: frame.midY))
+        }
+        try await Task.sleep(for: .milliseconds(150))
         try Self.pressKeys("cmd+a", to: app)
+        try await Task.sleep(for: .milliseconds(50))
         Self.type(text, to: app)
     }
 
-    /// Chooses a menu bar item by its path, like "File > New Window".
+    /// Chooses a menu bar item by its path, like "File > New Window". When a name doesn't
+    /// match, the error lists what that menu does hold.
     func chooseMenu(_ path: String, in app: NSRunningApplication) throws {
         let titles = path.split(separator: ">").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        guard !titles.isEmpty else { throw ComputerError.noSuchMenu(path) }
+        guard !titles.isEmpty else { throw ComputerError.noSuchMenu(path, available: []) }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        guard var current: AXUIElement = Self.element(root, "AXMenuBar") else { throw ComputerError.noSuchMenu(path) }
+        guard var current: AXUIElement = Self.element(root, "AXMenuBar") else {
+            throw ComputerError.noSuchMenu(path, available: [])
+        }
         for title in titles {
             // A menu bar item or menu item holds its items in a menu child.
             let items = Self.children(of: current).flatMap { child in
                 Self.string(child, "AXRole") == "AXMenu" ? Self.children(of: child) : [child]
             }
-            let match = items.first { (Self.string($0, "AXTitle") ?? "").lowercased() == title }
-                ?? items.first { (Self.string($0, "AXTitle") ?? "").lowercased().hasPrefix(title) }
-            guard let match else { throw ComputerError.noSuchMenu(path) }
+            // Menu titles often end in "…", which the model may leave off.
+            func normalized(_ element: AXUIElement) -> String {
+                (Self.string(element, "AXTitle") ?? "").lowercased()
+                    .replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            let wanted = title.replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            let match = items.first { normalized($0) == wanted }
+                ?? items.first { normalized($0).hasPrefix(wanted) }
+                ?? items.first { normalized($0).contains(wanted) }
+            guard let match else {
+                let available = items.compactMap { Self.string($0, "AXTitle") }.filter { !$0.isEmpty }
+                throw ComputerError.noSuchMenu(path, available: available)
+            }
             current = match
         }
+        if (Self.info(of: current)?.enabled ?? true) == false { throw ComputerError.menuDisabled(path) }
         guard AXUIElementPerformAction(current, "AXPress" as CFString) == .success else {
-            throw ComputerError.noSuchMenu(path)
+            throw ComputerError.noSuchMenu(path, available: [])
         }
+    }
+
+    /// Scrolls the app's front window (or, given a control, the area it's in) up or down by
+    /// about a screenful.
+    func scroll(down: Bool, around number: Int?, in app: NSRunningApplication) throws {
+        let target: AXUIElement
+        if let number {
+            target = try element(number)
+        } else {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            guard let window = Self.element(root, "AXFocusedWindow") ?? Self.element(root, "AXMainWindow") else {
+                throw ComputerError.noApp
+            }
+            target = window
+        }
+        guard let frame = Self.frame(of: target) else { throw ComputerError.couldNotAct(number ?? 0) }
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        let source = CGEventSource(stateID: .hidSystemState)
+        // Several small steps, as a trackpad sends, which every app handles.
+        for _ in 0..<6 {
+            guard let event = CGEvent(
+                scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: down ? -5 : 5, wheel2: 0, wheel3: 0
+            ) else { continue }
+            event.location = point
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Whether the element is part of a web page (in a browser or a web view).
+    private static func isInWebPage(_ element: AXUIElement) -> Bool {
+        var current = element
+        for _ in 0..<40 {
+            guard let parent = Self.element(current, "AXParent") else { return false }
+            if string(parent, "AXRole") == "AXWebArea" { return true }
+            current = parent
+        }
+        return false
     }
 
     private func element(_ number: Int) throws -> AXUIElement {
@@ -311,13 +427,13 @@ final class AccessibilityReader {
 
     private static let infoAttributes = [
         "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue",
-        "AXEnabled", "AXChildren"
+        "AXEnabled", "AXChildren", "AXHelp", "AXSelected"
     ] as CFArray
 
     private static func info(of element: AXUIElement) -> ElementInfo? {
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, infoAttributes, [], &values) == .success,
-              let values = values as? [AnyObject], values.count == 8,
+              let values = values as? [AnyObject], values.count == 10,
               let role = values[0] as? String else { return nil }
         return ElementInfo(
             role: role,
@@ -326,7 +442,9 @@ final class AccessibilityReader {
             label: values[3] as? String,
             value: describe(values[4]),
             placeholder: values[5] as? String,
+            help: values[8] as? String,
             enabled: (values[6] as? Bool) ?? true,
+            selected: (values[9] as? Bool) ?? false,
             children: (values[7] as? [AXUIElement]) ?? []
         )
     }
@@ -384,17 +502,22 @@ final class AccessibilityReader {
 enum ComputerError: LocalizedError {
     case noSuchControl(Int)
     case couldNotAct(Int)
-    case noSuchMenu(String)
+    /// With the items the menu does hold where the path stopped matching.
+    case noSuchMenu(String, available: [String])
+    case menuDisabled(String)
     case unknownKeys(String)
     case noSuchApp(String)
     case noApp
 
     var errorDescription: String? {
         switch self {
-        case .noSuchControl(let number): "There's no control [\(number)] in the latest look. Look again and use a number from it."
+        case .noSuchControl(let number): "There's no control [\(number)] on the screen now. Use a number from the current screen."
         case .couldNotAct(let number): "Control [\(number)] didn't respond."
-        case .noSuchMenu(let path): "There's no menu item \"\(path)\". Check the menu names in the app."
-        case .unknownKeys(let keys): "\"\(keys)\" isn't a key Omnis knows. Use names like return, tab, escape, cmd+n."
+        case .noSuchMenu(let path, let available) where !available.isEmpty:
+            "There's no menu item \"\(path)\". That menu has: " + available.prefix(40).joined(separator: ", ")
+        case .noSuchMenu(let path, _): "There's no menu item \"\(path)\". Use the names in the menu bar list."
+        case .menuDisabled(let path): "\"\(path)\" is dimmed right now, so it can't be chosen."
+        case .unknownKeys(let keys): "\"\(keys)\" isn't a key Omnis knows. Use names like return, tab, escape, space, up, down, cmd+n."
         case .noSuchApp(let name): "There's no app called \"\(name)\" on this Mac."
         case .noApp: "No app is open to act in. Open one first."
         }

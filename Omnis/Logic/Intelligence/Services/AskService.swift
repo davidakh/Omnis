@@ -673,9 +673,9 @@ final class AskService {
     // MARK: - Computer use
 
     /// Carries out a request in the user's apps: the model reads the app through
-    /// Accessibility and acts on its controls with `ComputerSession`'s tools, step by step,
+    /// Accessibility and acts on its controls one step at a time (see `ComputerAgent`),
     /// waiting for the user's Allow before anything that can't be undone. It ends by saying
-    /// what it did, which streams in as the answer.
+    /// what it did, which comes in as the answer.
     private func act(
         _ question: String,
         conversation: Conversation,
@@ -688,13 +688,14 @@ final class AskService {
             continuation.yield(.text(String(localized: "To do that, Omnis needs Accessibility access, so it can use your apps for you. Turn it on in System Settings, then ask again.")))
             return
         }
-        // Tools need a model that can call them; the Claude and OpenAI adapters can't yet.
-        let driver = model.model.capabilities.contains(.toolCalling) ? model : try resolver.onDevice()
-        if let load = driver.load { try await load.run() }
+        // Any model can drive it, the user's chosen one included: each step is a plain prompt.
+        if let load = model.load { try await load.run() }
         try Task.checkCancellation()
+        let fallback = [.applePrivateCloud, .local].contains(model.provider) ? try? resolver.onDevice() : nil
 
-        // About 40 tokens a control, a fifth of what the model may read, so several readings fit.
-        let maxControls = min(200, max(40, driver.answerBudget / 40))
+        // Only the current screen is in each prompt: about half the budget for it, at
+        // roughly 20 tokens a control.
+        let maxControls = min(250, max(30, model.answerBudget / 2 / 20))
         let computer = ComputerSession(maxControls: maxControls) { event in
             switch event {
             case .status(let status): continuation.yield(.status(status))
@@ -703,19 +704,17 @@ final class AskService {
             }
         }
         continuation.yield(.status(thinking.begin()))
-        // Start with what's in front, so the first step needn't be a look.
-        let firstLook = computer.look(app: "")
 
-        let (summary, history) = conversation.parts(for: driver)
-        let session = Self.session(
-            model: driver, using: driver.model, instructions: Self.computerInstructions,
-            summary: summary, history: history, tools: computer.tools
+        var agent = ComputerAgent(
+            request: question,
+            earlier: Self.recap(conversation, for: model),
+            computer: computer,
+            model: model,
+            fallback: fallback,
+            contextOptions: Self.contextOptions(for: model, thinks: false)
         )
-        let prompt = "Request: \(question)\n\nWhat's on screen now:\n\(firstLook)"
-        let stream = session.streamResponse(to: prompt, options: GenerationOptions(temperature: 0.2))
-        for try await snapshot in stream {
-            continuation.yield(.text(snapshot.content))
-        }
+        let message = try await agent.run()
+        continuation.yield(.text(message))
 
         let actions = computer.actions
         if !actions.isEmpty {
@@ -723,18 +722,18 @@ final class AskService {
         }
     }
 
-    private static let computerInstructions = """
-        You are Omnis, using the apps on the user's Mac for them through tools. Work in small \
-        steps. Each app's window is listed as controls with [numbers]: act on them by number, \
-        using only numbers from the latest listing (every action returns a fresh one). Use \
-        open_app to open or switch apps, open_link for web addresses, choose_menu for menu bar \
-        commands, and press_keys only when there's no control for it. Check that each step did \
-        what you meant before the next. If you need something you weren't told (who to message, \
-        what to write, which one), stop and ask instead of guessing. Steps that can't be undone \
-        are confirmed with the user automatically; if one isn't allowed, stop. Never do more \
-        than was asked. When finished, say in one or two short sentences what you did, or what \
-        stopped you.
-        """
+    /// The conversation before a computer-use request, short enough to repeat in every step:
+    /// its summary and the last few turns, answers cut to their opening.
+    private static func recap(_ conversation: Conversation, for model: ResolvedModel) -> String {
+        let (summary, history) = conversation.parts(for: model)
+        var parts: [String] = []
+        if !summary.isEmpty { parts.append(String(summary.prefix(600))) }
+        for turn in history.suffix(3) {
+            let answer = turn.answer.count > 300 ? String(turn.answer.prefix(300)) + "…" : turn.answer
+            parts.append("User: \(turn.question)\nOmnis: \(answer)")
+        }
+        return parts.joined(separator: "\n")
+    }
 
     /// A short, user-facing explanation for a failed answer.
     static func message(for error: Error) -> String {
