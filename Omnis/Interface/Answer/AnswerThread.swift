@@ -11,6 +11,10 @@ final class AnswerThread: Hashable {
     struct Turn: Identifiable {
         let id = UUID()
         let question: String
+        /// Images and files sent with the question.
+        var attachments: [AskAttachment] = []
+        /// What the answer was based on (see `AskTurn.note`); saved, and sent with follow-ups.
+        var note = ""
         /// The answer so far; grows as it streams.
         var answer = ""
         /// What's happening before the first words arrive ("Thinking"…).
@@ -30,6 +34,12 @@ final class AnswerThread: Hashable {
         var screenApp: String?
         /// About how long the model thought before answering, when it did.
         var thoughtSeconds: Int?
+        /// The steps computer use took, in order ("Opened Messages").
+        var actions: [String] = []
+        /// A step waiting for the user's Allow.
+        var approval: ActionApproval?
+        /// Computer use needed Accessibility access, which isn't granted.
+        var needsAccessibility = false
         /// The web pages the answer drew on, when it searched the web.
         var webSources: [WebResult] = []
         /// Set when the web should have been searched but couldn't be.
@@ -63,6 +73,8 @@ final class AnswerThread: Hashable {
     private(set) var turns: [Turn] = []
     /// The follow-up being typed, kept across the compact bar.
     var draft = ""
+    /// What's attached to the follow-up being typed.
+    let tray = AttachmentTray()
     /// Bumped each time an answer settles, so the chat can refocus its field.
     private(set) var finishedCount = 0
 
@@ -70,6 +82,8 @@ final class AnswerThread: Hashable {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     /// The summary of the earliest turns once the thread grows long, and how many it covers.
     @ObservationIgnored private var memory = ConversationMemory()
+    /// Bringing `memory` up to date after an answer, when one is.
+    @ObservationIgnored private var memoryTask: Task<Void, Never>?
     /// The saved chat, once the first answer is saved. Observed, so Rename and Delete become
     /// available when it appears.
     private(set) var chatID: UUID?
@@ -78,11 +92,13 @@ final class AnswerThread: Hashable {
     let isResumed: Bool
 
     /// Starts answering `question` right away, or opens empty to wait for one.
-    /// - Parameter fromList: started from the conversations list, so leaving returns there.
-    init(state: AppState, question: String?, fromList: Bool = false) {
+    /// - Parameters:
+    ///   - attachments: images and files sent with `question`.
+    ///   - fromList: started from the conversations list, so leaving returns there.
+    init(state: AppState, question: String?, attachments: [AskAttachment] = [], fromList: Bool = false) {
         self.state = state
         self.isResumed = fromList
-        if let question { ask(question) }
+        if let question { ask(question, attachments: attachments) }
     }
 
     /// Reopens a saved chat with its earlier turns, so the conversation can continue; new turns
@@ -91,7 +107,7 @@ final class AnswerThread: Hashable {
         self.state = state
         self.isResumed = true
         self.chatID = chat.id
-        turns = chat.orderedTurns.map { Turn(question: $0.question, answer: $0.answer, isStreaming: false) }
+        turns = chat.orderedTurns.map { Turn(question: $0.question, note: $0.note, answer: $0.answer, isStreaming: false) }
         memory = ConversationMemory(summary: chat.summary, coveredTurns: min(chat.summarizedTurns, turns.count))
     }
 
@@ -114,15 +130,25 @@ final class AnswerThread: Hashable {
             .joined(separator: "\n\n")
     }
 
-    func ask(_ question: String) {
-        streamTask?.cancel()
-        let history = turns
+    /// The finished turns, as the model reads them.
+    private var history: [AskTurn] {
+        turns
             .filter { !$0.isStreaming && !$0.failed }
-            .map { AskTurn(question: $0.question, answer: $0.answer, usedScreen: $0.screenSource != nil, usedWeb: !$0.webSources.isEmpty) }
-        turns.append(Turn(question: question))
+            .map {
+                AskTurn(
+                    question: $0.question, answer: $0.answer,
+                    usedScreen: $0.screenSource != nil, usedWeb: !$0.webSources.isEmpty, note: $0.note
+                )
+            }
+    }
+
+    func ask(_ question: String, attachments: [AskAttachment] = []) {
+        streamTask?.cancel()
+        let history = history
+        turns.append(Turn(question: question, attachments: attachments))
         let index = turns.count - 1
 
-        let stream = state.ask.answer(question, history: history, memory: memory)
+        let stream = state.ask.answer(question, history: history, memory: memory, attachments: attachments)
         streamTask = Task {
             do {
                 for try await event in stream {
@@ -149,9 +175,14 @@ final class AnswerThread: Hashable {
                         }
                     case .progress(let percent):
                         turns[index].progress = percent
-                    case .memory(let memory):
-                        self.memory = memory
-                        if let chatID { state.store.setMemory(memory, for: chatID) }
+                    case .note(let note):
+                        turns[index].note = note
+                    case .action(let action):
+                        withAnimation(SurfaceMotion.content) { turns[index].actions.append(action) }
+                    case .approval(let approval):
+                        withAnimation(SurfaceMotion.content) { turns[index].approval = approval }
+                    case .accessibilityNeeded:
+                        turns[index].needsAccessibility = true
                     case .text(let text):
                         if turns[index].answer.isEmpty {
                             withAnimation(SurfaceMotion.content) { turns[index].answer = text }
@@ -182,6 +213,13 @@ final class AnswerThread: Hashable {
         finish(index)
     }
 
+    /// Answers a step waiting for the user's Allow, and puts the request away.
+    func resolve(_ approval: ActionApproval, allowed: Bool) {
+        approval.resolve(allowed)
+        guard let index = turns.firstIndex(where: { $0.approval?.id == approval.id }) else { return }
+        withAnimation(SurfaceMotion.content) { turns[index].approval = nil }
+    }
+
     /// Abandons any answer in flight, for when the thread is closed.
     func cancel() {
         streamTask?.cancel()
@@ -189,12 +227,18 @@ final class AnswerThread: Hashable {
 
     private func finish(_ index: Int) {
         turns[index].duration = Date.now.timeIntervalSince(turns[index].askedAt)
-        withAnimation(SurfaceMotion.content) { turns[index].isStreaming = false }
+        // A step still waiting when the answer ends (it was stopped) is declined.
+        turns[index].approval?.resolve(false)
+        withAnimation(SurfaceMotion.content) {
+            turns[index].isStreaming = false
+            turns[index].approval = nil
+        }
         let turn = turns[index]
         if !turn.failed, !turn.answer.isEmpty {
             let isNewChat = chatID == nil
-            let id = state.store.recordTurn(chatID: chatID, question: turn.question, answer: turn.answer)
+            let id = state.store.recordTurn(chatID: chatID, question: turn.question, answer: turn.answer, note: turn.note)
             chatID = id
+            refreshMemory()
             // A new chat starts out named after its question; give it a short title.
             if isNewChat {
                 Task { [store = state.store, titler = ChatTitler(resolver: state.resolver)] in
@@ -205,6 +249,22 @@ final class AnswerThread: Hashable {
             }
         }
         finishedCount += 1
+    }
+
+    /// Folds older turns into the summary once enough have piled up. In the background, after
+    /// an answer: the next question never waits for it, and until it's done that question
+    /// still gets those turns, shortened (see `ConversationSummarizer.digest`).
+    private func refreshMemory() {
+        guard memoryTask == nil else { return }
+        let (history, memory) = (history, memory)
+        memoryTask = Task { [weak self, ask = state.ask] in
+            let updated = await ask.refreshMemory(history: history, memory: memory)
+            guard let self else { return }
+            memoryTask = nil
+            guard let updated else { return }
+            self.memory = updated
+            if let chatID { state.store.setMemory(updated, for: chatID) }
+        }
     }
 
     static func == (lhs: AnswerThread, rhs: AnswerThread) -> Bool { lhs === rhs }

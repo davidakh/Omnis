@@ -8,11 +8,14 @@ struct AnswerView: View {
     var title: String? = nil
     /// The field's placeholder before anything has been asked.
     var emptyPlaceholder = String(localized: "Ask anything")
+    /// Shown beside the chats sidebar: the toolbars sit closer to the divider on that side.
+    var besideSidebar = false
     let onBack: () -> Void
 
     @Environment(SurfaceState.self) private var surface: SurfaceState?
     @State private var isRenaming = false
     @State private var thinkingOrb = OrbAnimation(epoch: .now, epochPhase: 0)
+    @State private var voice = VoiceInput()
     @FocusState private var fieldFocused: Bool
 
     private static var size: CGSize { CGSize(width: 340, height: 400) }
@@ -34,6 +37,8 @@ struct AnswerView: View {
                 bottomBar.frame(minHeight: 32, alignment: .bottom)
             }
             .padding(20)
+            // Beside the sidebar the back button and the field sit 8 pt from the divider.
+            .padding(.leading, besideSidebar ? -12 : 0)
         }
         .frame(width: Self.size.width, height: Self.size.height)
         // Ready for a follow-up whenever nothing is streaming: on opening empty, on returning
@@ -42,6 +47,7 @@ struct AnswerView: View {
             if !isAnswering { focusField() }
         }
         .onChange(of: thread.finishedCount) { focusField() }
+        .onDisappear { Task { await voice.stop() } }
     }
 
     // MARK: Bars
@@ -63,6 +69,19 @@ struct AnswerView: View {
 
     @ViewBuilder
     private var bottomBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // What's attached to the follow-up, above the field.
+            if !isAnswering, !thread.tray.isEmpty || thread.tray.problem != nil {
+                AttachmentChips(tray: thread.tray)
+                    .transition(.blurReplace)
+            }
+            bottomRow
+        }
+        .animation(SurfaceMotion.content, value: thread.tray.isEmpty)
+    }
+
+    @ViewBuilder
+    private var bottomRow: some View {
         HStack(alignment: .bottom, spacing: 6) {
             if isAnswering {
                 SurfaceShareButton(item: thread.shareText, subject: thread.displayTitle)
@@ -76,8 +95,11 @@ struct AnswerView: View {
                 SurfaceButton("stop.fill", style: .prominent) { thread.stop() }
                     .transition(.blurReplace)
             } else {
+                SurfaceButton("plus") { thread.tray.pick() }
+                    .help(String(localized: "Attach Images or Files"))
+                    .transition(.blurReplace)
                 // Fills the bar and grows upward with its text, from a capsule into a rounded rect.
-                TextField(turns.isEmpty ? emptyPlaceholder : String(localized: "Ask Followup Question"), text: $thread.draft, axis: .vertical)
+                TextField("", text: $thread.draft, prompt: Text(placeholder), axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.body)
                     .foregroundStyle(.white)
@@ -89,11 +111,34 @@ struct AnswerView: View {
                     .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                     .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .transition(.blurReplace)
-                SurfaceButton("arrow.up", style: .prominent) { sendFollowUp() }
+                if showsMic {
+                    SurfaceButton(voice.isActive ? "mic.fill" : "mic", style: voice.isActive ? .prominent : .standard) {
+                        toggleVoice()
+                    }
                     .transition(.blurReplace)
+                } else {
+                    SurfaceButton("arrow.up", style: .prominent) { sendFollowUp() }
+                        .transition(.blurReplace)
+                }
             }
         }
         .animation(SurfaceMotion.content, value: isAnswering)
+        .animation(SurfaceMotion.content, value: showsMic)
+    }
+
+    /// With nothing to send, the send button is a mic; it stays one while dictating, to stop.
+    private var showsMic: Bool {
+        voice.isActive
+            || (thread.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && thread.tray.items.isEmpty)
+    }
+
+    private var placeholder: String {
+        if let failure = voice.failure { return failure }
+        switch voice.phase {
+        case .idle: return turns.isEmpty ? emptyPlaceholder : String(localized: "Ask Followup Question")
+        case .preparing: return String(localized: "Getting ready…")
+        case .listening: return String(localized: "Listening…")
+        }
     }
 
     // MARK: Conversation
@@ -129,13 +174,18 @@ struct AnswerView: View {
             }
         }
         .mask {
-            // The same soft fade as `FadingScroll`: from the edges to just past the toolbars.
-            let h = Self.size.height
+            // A strong fade: text all but disappears behind the toolbars, then eases in just
+            // past them.
+            let (h, top, bottom) = (Self.size.height, Self.topClear, Self.bottomClear)
             LinearGradient(
                 stops: [
                     .init(color: .clear, location: 0),
-                    .init(color: .black, location: (Self.topClear + 8) / h),
-                    .init(color: .black, location: (h - Self.bottomClear - 12) / h),
+                    .init(color: .black.opacity(0.08), location: top * 0.45 / h),
+                    .init(color: .black.opacity(0.45), location: top * 0.85 / h),
+                    .init(color: .black, location: (top + 12) / h),
+                    .init(color: .black, location: (h - bottom - 16) / h),
+                    .init(color: .black.opacity(0.45), location: (h - bottom * 0.85) / h),
+                    .init(color: .black.opacity(0.08), location: (h - bottom * 0.45) / h),
                     .init(color: .clear, location: 1)
                 ],
                 startPoint: .top, endPoint: .bottom
@@ -146,6 +196,20 @@ struct AnswerView: View {
 
     private func turnView(_ turn: AnswerThread.Turn) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            // What was attached, above the question it went with.
+            if !turn.attachments.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(turn.attachments) { AttachmentChip(attachment: $0) }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .defaultScrollAnchor(.trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 40)
+                .padding(.bottom, -6)
+            }
+
             Text(turn.question)
                 .font(Self.font)
                 .foregroundStyle(.white)
@@ -175,6 +239,28 @@ struct AnswerView: View {
                     .transition(.blurReplace)
             }
 
+            // The steps computer use took, as it takes them.
+            if !turn.actions.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(turn.actions.enumerated()), id: \.offset) { _, action in
+                        Label(action, systemImage: "checkmark.circle.fill")
+                            .labelStyle(.titleOnly)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.4))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .transition(.blurReplace)
+                    }
+                }
+            }
+
+            // A step that can't be undone, waiting for the user.
+            if let approval = turn.approval {
+                ApprovalCard(approval: approval) { allowed in
+                    thread.resolve(approval, allowed: allowed)
+                }
+                .transition(.blurReplace)
+            }
+
             if turn.answer.isEmpty && turn.isStreaming {
                 HStack(spacing: 8) {
                     ShimmerText(turn.status)
@@ -194,6 +280,11 @@ struct AnswerView: View {
 
             if let notice = turn.screenNotice {
                 ScreenNotice(reason: notice)
+                    .transition(.opacity)
+            }
+
+            if turn.needsAccessibility {
+                AccessibilityNotice()
                     .transition(.opacity)
             }
 
@@ -252,11 +343,34 @@ struct AnswerView: View {
         fieldFocused = true
     }
 
+    /// Sends the follow-up with what's attached; attachments alone are enough to ask about.
+    /// Waits for files still being read, so none are left behind.
     private func sendFollowUp() {
+        // Sending mid-dictation (Return) waits for the last words before asking.
+        if voice.isActive {
+            Task {
+                await voice.stop()
+                sendFollowUp()
+            }
+            return
+        }
         let text = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isAnswering else { return }
+        let hasAttachments = !thread.tray.items.isEmpty
+        guard !text.isEmpty || hasAttachments, !thread.tray.isLoading, !isAnswering else { return }
         thread.draft = ""
-        thread.ask(text)
+        thread.ask(text.isEmpty ? AttachmentTray.defaultQuestion : text, attachments: thread.tray.take())
+    }
+
+    /// Starts dictating into the field, after whatever is already typed, or stops.
+    private func toggleVoice() {
+        if voice.isActive {
+            Task { await voice.stop() }
+            return
+        }
+        let typed = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        voice.start { transcript in
+            thread.draft = typed.isEmpty ? transcript : typed + " " + transcript
+        }
     }
 }
 
@@ -371,7 +485,7 @@ private struct WebSources: View {
                 .font(.system(size: 13, weight: .medium))
                 .padding(.horizontal, 12)
                 .frame(height: 28)
-                .background(.white.opacity(0.08), in: Capsule())
+                .background(.ultraThinMaterial, in: Capsule())
                 .contentShape(Capsule())
             }
             .menuStyle(.button)
@@ -380,6 +494,70 @@ private struct WebSources: View {
             .fixedSize()
             .help(sources.map(\.title).joined(separator: "\n"))
         }
+    }
+}
+
+/// A computer-use step that can't be undone ("Press button “Send” in Messages"), with Allow
+/// and Don't Allow.
+private struct ApprovalCard: View {
+    let approval: ActionApproval
+    let onChoice: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(approval.summary, systemImage: "hand.raised.fill")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("Don't Allow") { onChoice(false) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
+                    .background(.quinary)
+                    .clipShape(Capsule())
+                Button("Allow") { onChoice(true) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
+                    .background(.white)
+                    .clipShape(Capsule())
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 16).fill(.ultraThinMaterial))
+    }
+}
+
+/// Why computer use couldn't start, with a shortcut to grant Accessibility.
+private struct AccessibilityNotice: View {
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Omnis needs Accessibility access to use your apps.", systemImage: "accessibility")
+                .font(.system(size: 11))
+                .padding(.horizontal, 2)
+                .foregroundStyle(.white.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Open Settings") { openURL(AccessibilityPermission.settingsURL) }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background(.quinary)
+                .clipShape(Capsule())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 16).fill(.ultraThinMaterial))
     }
 }
 
