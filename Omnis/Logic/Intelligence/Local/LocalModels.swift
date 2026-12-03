@@ -109,7 +109,9 @@ final class LocalModelStore {
     private(set) var downloads: [String: DownloadState] = [:]
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
 
-    nonisolated static let root: URL = URL.applicationSupportDirectory.appending(path: "Models", directoryHint: .isDirectory)
+    nonisolated static let root: URL = URL.applicationSupportDirectory
+        .appending(path: "Omnis", directoryHint: .isDirectory)
+        .appending(path: "Models", directoryHint: .isDirectory)
 
     /// Written once every file is in place, so a half-finished download never counts as installed.
     nonisolated private static let completeMarker = ".omnis-complete"
