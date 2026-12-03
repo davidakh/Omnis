@@ -101,6 +101,8 @@ final class VoiceInput {
         }
 
         try await analyzer.start(inputSequence: inputs)
+        // Stopped while preparing: don't open the microphone.
+        try Task.checkCancellation()
         try Self.installTap(on: engine, from: inputFormat, to: analyzerFormat, into: continuation)
         engine.prepare()
         try engine.start()
@@ -118,7 +120,8 @@ final class VoiceInput {
             throw VoiceInputError.unsupportedLocale
         }
         let ratio = analyzerFormat.sampleRate / inputFormat.sampleRate
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { @Sendable buffer, _ in
+        try engine.inputNode.installAudioTap(onBus: 0, bufferSize: 4096, format: inputFormat) { readOnlyBuffer, _ in
+            let buffer = AVAudioPCMBuffer(copying: readOnlyBuffer)
             let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up))
             guard let converted = AVAudioPCMBuffer(pcmFormat: analyzerFormat, frameCapacity: capacity) else { return }
             nonisolated(unsafe) var consumed = false

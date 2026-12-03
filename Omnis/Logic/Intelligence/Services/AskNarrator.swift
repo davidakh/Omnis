@@ -5,7 +5,7 @@ import FoundationModels
 /// last step before the answer, and whether that step is worth thinking through.
 @Generable
 struct AskNarration {
-    @Guide(description: "true only if a good answer takes careful step-by-step reasoning: math, multi-step logic, debugging or writing code, comparing options, or planning. false for facts, definitions, summaries, rewording, quick lookups and chat")
+    @Guide(description: "true only if answering is impossible without working it out step by step: multi-step math or debugging code. false for everything else, including facts, definitions, explanations, summaries, writing, comparisons, advice, lookups and chat")
     var needsReasoning: Bool
     @Guide(description: "One short, friendly first-person sentence telling the user what you're about to do, naming the specific topic or app, like \"Let me look up the latest details about the NFL Draft.\" or \"I'll take a closer look at Messages.\" Never answer the question.")
     var preface: String
@@ -23,7 +23,8 @@ struct AskNarrator {
         var needs: ContextNeeds
         /// The app whose window will be read, when the screen is.
         var appName: String?
-        var summarizes: Bool
+        /// The images and files attached to the question.
+        var attachmentNames: [String] = []
     }
 
     struct Result {
@@ -49,10 +50,15 @@ struct AskNarrator {
         let model = SystemLanguageModel.default
         guard model.isAvailable else { return nil }
         var steps: [String] = []
+        if plan.needs.action {
+            steps.append("do it for the user in their apps (starting in \(plan.appName ?? "the app in front")), step by step")
+        }
+        if !plan.attachmentNames.isEmpty {
+            steps.append("read the attached \(plan.attachmentNames.prefix(3).map { "\"\($0)\"" }.joined(separator: ", "))")
+        }
         if let query = plan.needs.searchQuery { steps.append("search the web for \"\(query)\"") }
         if !plan.needs.links.isEmpty { steps.append("read the linked page") }
         if plan.needs.screen { steps.append("look at the \(plan.appName.map { "\($0) window" } ?? "window") on the user's screen") }
-        if plan.summarizes { steps.append("go over the conversation so far") }
         let session = LanguageModelSession(model: model, instructions: """
             You narrate what an assistant named Omnis is doing while it prepares an answer. \
             Speak as Omnis. Be specific to the user's message and never answer it.
@@ -87,6 +93,14 @@ struct AskNarrator {
 
     /// What's being looked at, for when the on-device model can't say it.
     static func fallbackPreface(for plan: Plan) -> String? {
+        if plan.needs.action {
+            return String(localized: "I'll take care of that for you.")
+        }
+        if let name = plan.attachmentNames.first {
+            return plan.attachmentNames.count == 1
+                ? String(localized: "Let me take a look at \(name).")
+                : String(localized: "Let me look through what you attached.")
+        }
         let screen = plan.appName.map { String(localized: "I'll take a closer look at \($0).") }
             ?? String(localized: "I'll give your screen a look.")
         switch (plan.needs.screen, plan.needs.searchQuery != nil, !plan.needs.links.isEmpty) {

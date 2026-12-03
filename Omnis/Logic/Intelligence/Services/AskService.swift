@@ -18,14 +18,20 @@ enum AskEvent {
     /// How fast the answer was written: tokens generated per second, from its first word to
     /// its last. Sent once it's done, when the model reports its token count.
     case speed(tokensPerSecond: Double)
-    /// Older turns were folded into the conversation's summary: keep it for the next questions.
-    case memory(ConversationMemory)
+    /// What the answer was based on (see `AskTurn.note`): keep it with the turn for follow-ups.
+    case note(String)
     /// A sentence up front about what Omnis is doing ("Let me look up…"), shown until the answer starts.
     case preface(String)
     /// About how far along the answer is, 0–99, until its first word.
     case progress(Int)
     /// The model thought before answering, for about this many seconds.
     case thought(seconds: Int)
+    /// Computer use took a step ("Pressed button “Send” in Messages").
+    case action(String)
+    /// Computer use wants to do something that can't be undone, and waits for the user's Allow.
+    case approval(ActionApproval)
+    /// Computer use needs the Accessibility permission, which isn't granted.
+    case accessibilityNeeded
 }
 
 /// Thinking went on past its cap without a word of the answer.
@@ -63,6 +69,24 @@ nonisolated private final class ThinkingStatus: Sendable {
     }
 }
 
+/// The thread so far: its finished turns and the summary of the earliest.
+private struct Conversation {
+    let history: [AskTurn]
+    let memory: ConversationMemory
+
+    /// What `model` reads of it: the latest turns word for word, and as the earlier part, the
+    /// summary followed by any turns since that don't fit but aren't summarized yet, shortened.
+    /// Nothing said is ever left out while its summary is still to come.
+    func parts(for model: ResolvedModel) -> (earlier: String, recent: [AskTurn]) {
+        let (older, recent) = ConversationSummarizer.window(Array(history.dropFirst(memory.coveredTurns)), model: model)
+        let digest = ConversationSummarizer.digest(older, model: model)
+        let earlier = [memory.summary, digest.isEmpty ? "" : "Then, in short:\n\(digest)"]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        return (earlier, recent)
+    }
+}
+
 /// What was gathered for a question besides the conversation: the screen and web results, or
 /// why each one that was meant to be included is missing.
 private struct GatheredContext {
@@ -85,11 +109,14 @@ final class AskService {
         self.settings = settings
     }
 
-    /// - Parameter memory: the summary of the thread's earliest turns, and how many it covers.
+    /// - Parameters:
+    ///   - memory: the summary of the thread's earliest turns, and how many it covers.
+    ///   - attachments: images and files attached to this question, already read.
     func answer(
         _ question: String,
         history: [AskTurn],
-        memory: ConversationMemory = ConversationMemory()
+        memory: ConversationMemory = ConversationMemory(),
+        attachments: [AskAttachment] = []
     ) -> AsyncThrowingStream<AskEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -112,38 +139,33 @@ final class AskService {
                     if let load = model.load {
                         Task { try? await load.run() }
                     }
-                    // A long thread folds its older turns into the summary while the context is
-                    // gathered, so the answer still knows the whole conversation.
-                    let pending = Array(history.dropFirst(memory.coveredTurns))
-                    let summarizes = ConversationSummarizer.needsSummary(pending, model: model)
-                    if summarizes {
-                        continuation.yield(.status(String(localized: "Summarizing the Conversation")))
-                    }
-                    async let folded = summarizes
-                        ? ConversationSummarizer(resolver: resolver).fold(pending, into: memory, model: model)
-                        : nil
-                    let (gathered, narration) = await gatherContext(
-                        question, previous: history.last, model: model, summarizes: summarizes,
+                    // Images for a model that can't see them are described while the context is gathered.
+                    async let described = Self.describe(attachments, for: model)
+                    let (gathered, narration, acts) = await gatherContext(
+                        question, previous: history.last, model: model, attachments: attachments,
                         progress: progress, thinking: thinking, into: continuation
                     )
                     defer { narration?.cancel() }
-                    if summarizes {
-                        continuation.yield(.status(String(localized: "Summarizing the Conversation")))
-                    }
-                    var memory = memory
-                    if let updated = await folded {
-                        memory = updated
-                        continuation.yield(.memory(updated))
-                    }
+                    let attachments = await described
                     try Task.checkCancellation()
+                    // A request to do something in the user's apps is carried out, not answered.
+                    if acts {
+                        progress.stop()
+                        try await act(
+                            question, conversation: Conversation(history: history, memory: memory),
+                            model: model, thinking: thinking, into: continuation
+                        )
+                        continuation.finish()
+                        return
+                    }
                     progress.advance(to: 0.6, over: model.load == nil ? 0.5 : 2)
                     // Whether to think first, as the narration decided; usually known by now.
-                    let thinks = model.canThink ? await Self.decision(from: narration, within: 1.5) : false
-                    let recent = Array(history.dropFirst(memory.coveredTurns))
+                    let thinks = model.canThink ? await Self.decision(from: narration, within: 0.5) : false
+                    let conversation = Conversation(history: history, memory: memory)
                     do {
                         try await respond(
-                            question, history: recent, summary: memory.summary, gathered: gathered, model: model,
-                            thinks: thinks, progress: progress, thinking: thinking, into: continuation
+                            question, conversation: conversation, gathered: gathered, attachments: attachments,
+                            model: model, thinks: thinks, progress: progress, thinking: thinking, into: continuation
                         )
                     } catch where [.applePrivateCloud, .local].contains(model.provider) && !(error is CancellationError) {
                         // Network, quota, service or system failures (or a downloaded model that
@@ -151,8 +173,8 @@ final class AskService {
                         continuation.yield(.status(String(localized: "Answering on device")))
                         let fallback = try resolver.onDevice()
                         try await respond(
-                            question, history: recent, summary: memory.summary, gathered: gathered, model: fallback,
-                            thinks: false, progress: progress, thinking: thinking, into: continuation
+                            question, conversation: conversation, gathered: gathered, attachments: attachments,
+                            model: fallback, thinks: false, progress: progress, thinking: thinking, into: continuation
                         )
                     }
                     continuation.finish()
@@ -164,40 +186,69 @@ final class AskService {
         }
     }
 
+    /// Folds turns that no longer fit word for word into the summary, once enough have piled
+    /// up. Run after an answer, in the background, so no one waits for a summary; nil when
+    /// there's nothing to do yet.
+    func refreshMemory(history: [AskTurn], memory: ConversationMemory) async -> ConversationMemory? {
+        guard let model = (try? await resolver.resolve()) ?? (try? resolver.onDevice()) else { return nil }
+        return await ConversationSummarizer(resolver: resolver).refresh(history, memory: memory, model: model)
+    }
+
+    /// Attached images described in words, for a model that can't see them; unchanged otherwise.
+    private static func describe(_ attachments: [AskAttachment], for model: ResolvedModel) async -> [AskAttachment] {
+        guard !model.supportsVision, attachments.contains(where: { $0.image != nil }) else { return attachments }
+        return await withTaskGroup(of: (Int, String?).self) { group in
+            for (index, attachment) in attachments.enumerated() {
+                guard let image = attachment.image else { continue }
+                group.addTask { (index, await ScreenContextProvider.describe(image)) }
+            }
+            var described = attachments
+            for await (index, description) in group {
+                described[index].description = description
+            }
+            return described
+        }
+    }
+
     /// Decides what the question needs, then captures the screen and searches the web at once.
     /// Each is only used when the question calls for it, so unrelated questions stay fast and
     /// never trigger the Screen Recording prompt.
     /// Once it's decided, the plan is narrated alongside (see `AskNarrator`); that runs on until
     /// the returned task is cancelled or done.
-    /// - Parameter summarizes: whether older turns are being summarized meanwhile.
+    /// - Parameter attachments: with some attached, "this" means them, so the screen is only
+    ///   looked at when the question names it.
     private func gatherContext(
         _ question: String,
         previous: AskTurn?,
         model: ResolvedModel,
-        summarizes: Bool,
+        attachments: [AskAttachment],
         progress: AskProgress,
         thinking: ThinkingStatus,
         into continuation: AsyncThrowingStream<AskEvent, Error>.Continuation
-    ) async -> (GatheredContext, narration: Task<Bool, Never>?) {
+    ) async -> (GatheredContext, narration: Task<Bool, Never>?, acts: Bool) {
         // A model that can't see images gets the screen described in words while the web is
         // searched and the model loads.
         let describesScreen = !model.supportsVision
+        let allowsScreen = settings.useScreen && (attachments.isEmpty || question.lowercased().contains("screen"))
         // Capture and read the screen while the planner decides, when access is already granted
         // (so this never prompts). Thrown away if the question turns out not to need it.
-        let early: Task<ScreenSnapshot, Error>? = settings.useScreen && ScreenRecordingPermission.isGranted
+        let early: Task<ScreenSnapshot, Error>? = allowsScreen && ScreenRecordingPermission.isGranted
             ? Task { try await ScreenContextProvider.capture() }
             : nil
         return await withTaskCancellationHandler {
             let needs = await ContextPlanner(resolver: resolver).plan(
-                question, previous: previous, allowsScreen: settings.useScreen, allowsWeb: settings.useWeb
+                question, previous: previous, allowsScreen: allowsScreen, allowsWeb: settings.useWeb
             )
             if !needs.screen { early?.cancel() }
-            let narration = narrate(needs, question: question, model: model, summarizes: summarizes, thinking: thinking, into: continuation)
+            let narration = narrate(needs, question: question, model: model, attachments: attachments, thinking: thinking, into: continuation)
+            // Computer use reads the app itself, through Accessibility.
+            if needs.action { return (GatheredContext(), narration, true) }
             // Rough times for what's ahead; the percentage only has to feel right.
+            let describesImages = describesScreen && attachments.contains { $0.image != nil }
             let seconds = max(
                 needs.searchQuery != nil ? 4 : needs.links.isEmpty ? 0 : 2.5,
                 needs.screen ? (describesScreen ? 4 : 1.5) : 0,
-                summarizes ? 4 : 0
+                describesImages ? 4 : 0
             )
             if seconds > 0 { progress.advance(to: 0.55, over: seconds) }
             async let screen = captureScreen(
@@ -206,7 +257,7 @@ final class AskService {
             async let web = searchWeb(needs, into: continuation)
             let (snapshot, screenNote) = await screen
             let (results, webNote) = await web
-            return (GatheredContext(screen: snapshot, screenNote: screenNote, web: results, webNote: webNote), narration)
+            return (GatheredContext(screen: snapshot, screenNote: screenNote, web: results, webNote: webNote), narration, false)
         } onCancel: {
             early?.cancel()
         }
@@ -223,19 +274,20 @@ final class AskService {
         _ needs: ContextNeeds,
         question: String,
         model: ResolvedModel,
-        summarizes: Bool,
+        attachments: [AskAttachment],
         thinking: ThinkingStatus,
         into continuation: AsyncThrowingStream<AskEvent, Error>.Continuation
     ) -> Task<Bool, Never>? {
-        let wantsPreface = needs.screen || needs.usesWeb || summarizes || model.provider == .local
+        let wantsPreface = needs.screen || needs.usesWeb || needs.action || !attachments.isEmpty || model.provider == .local
         guard wantsPreface || !model.isOnDevice else { return nil }
         let plan = AskNarrator.Plan(
             question: question,
             needs: needs,
-            appName: needs.screen ? ScreenContextProvider.frontmostAppName : nil,
-            summarizes: summarizes
+            appName: needs.screen || needs.action ? ScreenContextProvider.frontmostAppName : nil,
+            attachmentNames: attachments.map(\.name)
         )
-        let canThink = model.canThink
+        // Computer use works step by step instead of thinking first.
+        let canThink = model.canThink && !needs.action
         return Task {
             let narration = await AskNarrator().narrate(plan)
             guard !Task.isCancelled else { return false }
@@ -325,9 +377,9 @@ final class AskService {
 
     private func respond(
         _ question: String,
-        history: [AskTurn],
-        summary: String,
+        conversation: Conversation,
         gathered: GatheredContext,
+        attachments: [AskAttachment],
         model: ResolvedModel,
         thinks: Bool,
         progress: AskProgress,
@@ -357,15 +409,19 @@ final class AskService {
             try Task.checkCancellation()
         }
 
+        // What this model reads of the conversation; a fallback model may fit less of it.
+        let (summary, history) = conversation.parts(for: model)
         let context = await builder.build(
             question: question,
             screen: snapshot,
             screenNote: gathered.screenNote,
             web: gathered.web,
             webNote: gathered.webNote,
+            attachments: attachments,
             model: model
         )
         try Task.checkCancellation()
+        if !context.note.isEmpty { continuation.yield(.note(context.note)) }
 
         continuation.yield(.status(thinking.begin()))
         let thinks = thinks && model.canThink
@@ -450,10 +506,12 @@ final class AskService {
 
         return try await withThrowingTaskGroup(of: Attempt?.self) { group in
             group.addTask {
-                let stream = if let image = context.image {
+                let stream = if !context.images.isEmpty {
                     session.streamResponse(options: options, contextOptions: contextOptions) {
                         context.prompt
-                        Attachment(image).label("Screen")
+                        for item in context.images {
+                            Attachment(item.image).label(item.label)
+                        }
                     }
                 } else {
                     session.streamResponse(to: context.prompt, options: options, contextOptions: contextOptions)
@@ -498,21 +556,21 @@ final class AskService {
 
     /// Seconds a downloaded model may think, after reading the prompt, before it answers
     /// without thinking instead.
-    private static let localThinkingSeconds = 20.0
+    private static let localThinkingSeconds = 6.0
     /// Tokens a downloaded model may spend thinking, on top of the answer's.
-    private static let localThinkingTokens = 1_200
+    private static let localThinkingTokens = 400
 
     /// About how long thinking adds before the first word, for the percentage.
     private static func expectedThinking(for model: ResolvedModel) -> Double {
-        model.provider == .local ? localThinkingSeconds * 0.6 : 6
+        model.provider == .local ? localThinkingSeconds * 0.6 : 2
     }
 
-    /// Thinking is a moderate level, never deep, so it doesn't run long. Without thinking,
-    /// cloud models are asked for light reasoning (their own default can run long); a
-    /// downloaded model needs no level, as its plain instance doesn't think.
+    /// Speed comes first: cloud models always get the lightest reasoning level, thinking or
+    /// not (their own default can run long). A downloaded model needs no level, as its plain
+    /// instance doesn't think.
     private static func contextOptions(for model: ResolvedModel, thinks: Bool) -> ContextOptions {
         guard model.canThink, model.provider != .local || thinks else { return ContextOptions() }
-        return ContextOptions(reasoningLevel: thinks ? .moderate : .light)
+        return ContextOptions(reasoningLevel: .light)
     }
 
     /// About how long the model takes to start answering, for the percentage. A downloaded
@@ -521,11 +579,13 @@ final class AskService {
         switch model.provider {
         case .local:
             let characters = context.instructions.count + context.prompt.count + summary.count
-                + history.reduce(0) { $0 + $1.question.count + min($1.answer.count, Self.localHistoryAnswerLength) }
+                + history.reduce(0) {
+                    $0 + $1.question.count + $1.note.count + min($1.answer.count, ConversationSummarizer.localAnswerLength)
+                }
             var tokens = Double(characters) / model.charactersPerToken
-            // A screenshot is roughly one token per 28-pixel square.
-            if context.image != nil, let dimension = model.maximumImageDimension {
-                tokens += pow(Double(dimension) / 28, 2)
+            // An image is roughly one token per 28-pixel square.
+            if let dimension = model.maximumImageDimension {
+                tokens += Double(context.images.count) * pow(Double(dimension) / 28, 2)
             }
             let speed = settings.localModel.map { LocalModelSpeed.promptTokensPerSecond(for: $0) ?? $0.estimatedPromptSpeed } ?? 500
             return tokens / speed + 0.5
@@ -551,19 +611,23 @@ final class AskService {
         )
     }
 
-    /// How much of each earlier answer a downloaded model keeps.
-    private static let localHistoryAnswerLength = 700
+    /// How much of an older turn's note comes back with it; the latest turn's comes back whole.
+    private static let olderNoteLength = 240
 
     /// A session that already holds the thread's earlier turns as real prompts and responses,
-    /// so follow-ups read as a conversation rather than as more context to quote from. Turns
-    /// before those are carried by `summary`, in the instructions.
-    /// - Parameter languageModel: `model`'s own model, or its thinking instance.
+    /// so follow-ups read as a conversation rather than as more context to quote from. Each
+    /// turn carries its note (what it was based on). Turns before those are carried by
+    /// `summary`, in the instructions.
+    /// - Parameters:
+    ///   - languageModel: `model`'s own model, or its thinking instance.
+    ///   - tools: what the model may call (for computer use).
     private static func session(
         model: ResolvedModel,
         using languageModel: any LanguageModel,
         instructions: String,
         summary: String,
-        history: [AskTurn]
+        history: [AskTurn],
+        tools: [any Tool] = []
     ) -> LanguageModelSession {
         var instructions = instructions
         if !summary.isEmpty {
@@ -576,7 +640,7 @@ final class AskService {
             """
         }
         guard !history.isEmpty else {
-            return LanguageModelSession(model: languageModel, instructions: instructions)
+            return LanguageModelSession(model: languageModel, tools: tools, instructions: instructions)
         }
         func text(_ content: String) -> [Transcript.Segment] { [.text(Transcript.TextSegment(content: content))] }
         var entries: [Transcript.Entry] = [
@@ -585,19 +649,92 @@ final class AskService {
                 toolDefinitions: []
             ))
         ]
-        // Normally only the turns the summary doesn't cover yet; capped in case a summary
-        // couldn't be written. A downloaded model reads every earlier turn before its first
-        // word, so each answer is cut to its opening (enough to know what was said).
+        // The turns that fit word for word (see `ConversationSummarizer.window`). A downloaded
+        // model reads every earlier turn before its first word, so each answer is cut to its
+        // opening (enough to know what was said).
         let isLocal = model.provider == .local
-        for turn in history.suffix(ConversationSummarizer.maximumTurns(for: model)) {
-            let answer = isLocal && turn.answer.count > localHistoryAnswerLength
-                ? String(turn.answer.prefix(localHistoryAnswerLength)) + "…"
-                : turn.answer
-            entries.append(.prompt(Transcript.Prompt(segments: text(turn.question))))
+        let limit = ConversationSummarizer.localAnswerLength
+        for (index, turn) in history.enumerated() {
+            let answer = isLocal && turn.answer.count > limit ? String(turn.answer.prefix(limit)) + "…" : turn.answer
+            var question = turn.question
+            if !turn.note.isEmpty {
+                let isLatest = index == history.count - 1
+                let note = isLatest || turn.note.count <= olderNoteLength
+                    ? turn.note
+                    : String(turn.note.prefix(olderNoteLength)) + "…"
+                question += "\n\n[What this was answered from:\n\(note)]"
+            }
+            entries.append(.prompt(Transcript.Prompt(segments: text(question))))
             entries.append(.response(Transcript.Response(assetIDs: [], segments: text(answer))))
         }
-        return LanguageModelSession(model: languageModel, transcript: Transcript(entries: entries))
+        return LanguageModelSession(model: languageModel, tools: tools, transcript: Transcript(entries: entries))
     }
+
+    // MARK: - Computer use
+
+    /// Carries out a request in the user's apps: the model reads the app through
+    /// Accessibility and acts on its controls with `ComputerSession`'s tools, step by step,
+    /// waiting for the user's Allow before anything that can't be undone. It ends by saying
+    /// what it did, which streams in as the answer.
+    private func act(
+        _ question: String,
+        conversation: Conversation,
+        model: ResolvedModel,
+        thinking: ThinkingStatus,
+        into continuation: AsyncThrowingStream<AskEvent, Error>.Continuation
+    ) async throws {
+        guard AccessibilityPermission.ensure() else {
+            continuation.yield(.accessibilityNeeded)
+            continuation.yield(.text(String(localized: "To do that, Omnis needs Accessibility access, so it can use your apps for you. Turn it on in System Settings, then ask again.")))
+            return
+        }
+        // Tools need a model that can call them; the Claude and OpenAI adapters can't yet.
+        let driver = model.model.capabilities.contains(.toolCalling) ? model : try resolver.onDevice()
+        if let load = driver.load { try await load.run() }
+        try Task.checkCancellation()
+
+        // About 40 tokens a control, a fifth of what the model may read, so several readings fit.
+        let maxControls = min(200, max(40, driver.answerBudget / 40))
+        let computer = ComputerSession(maxControls: maxControls) { event in
+            switch event {
+            case .status(let status): continuation.yield(.status(status))
+            case .action(let action): continuation.yield(.action(action))
+            case .approval(let approval): continuation.yield(.approval(approval))
+            }
+        }
+        continuation.yield(.status(thinking.begin()))
+        // Start with what's in front, so the first step needn't be a look.
+        let firstLook = computer.look(app: "")
+
+        let (summary, history) = conversation.parts(for: driver)
+        let session = Self.session(
+            model: driver, using: driver.model, instructions: Self.computerInstructions,
+            summary: summary, history: history, tools: computer.tools
+        )
+        let prompt = "Request: \(question)\n\nWhat's on screen now:\n\(firstLook)"
+        let stream = session.streamResponse(to: prompt, options: GenerationOptions(temperature: 0.2))
+        for try await snapshot in stream {
+            continuation.yield(.text(snapshot.content))
+        }
+
+        let actions = computer.actions
+        if !actions.isEmpty {
+            continuation.yield(.note("Did on the Mac: " + actions.joined(separator: "; ")))
+        }
+    }
+
+    private static let computerInstructions = """
+        You are Omnis, using the apps on the user's Mac for them through tools. Work in small \
+        steps. Each app's window is listed as controls with [numbers]: act on them by number, \
+        using only numbers from the latest listing (every action returns a fresh one). Use \
+        open_app to open or switch apps, open_link for web addresses, choose_menu for menu bar \
+        commands, and press_keys only when there's no control for it. Check that each step did \
+        what you meant before the next. If you need something you weren't told (who to message, \
+        what to write, which one), stop and ask instead of guessing. Steps that can't be undone \
+        are confirmed with the user automatically; if one isn't allowed, stop. Never do more \
+        than was asked. When finished, say in one or two short sentences what you did, or what \
+        stopped you.
+        """
 
     /// A short, user-facing explanation for a failed answer.
     static func message(for error: Error) -> String {
