@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// An open chat, always with the chats list (`ConversationsScreen`, tab bar and all) beside it
+/// An open chat, always with the chats list (`ConversationsScreen`) beside it
 /// as a sidebar. Picking another chat in the sidebar swaps only the chat pane.
 struct ChatSplitView: View {
     @Bindable var state: AppState
@@ -15,7 +15,7 @@ struct ChatSplitView: View {
                 .frame(width: 1)
                 .padding(.vertical, 20)
             ZStack {
-                AnswerView(state: state, thread: thread, onBack: onBack)
+                AnswerView(state: state, thread: thread, besideSidebar: true, onBack: onBack)
                     .id(thread)
                     .transition(.blurReplace)
             }

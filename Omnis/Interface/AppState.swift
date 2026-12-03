@@ -218,9 +218,9 @@ final class AppState {
         if case .settings(let previous) = mode { mode = previous }
     }
 
-    /// Opens a thread answering `question`.
-    func openAnswer(_ question: String) {
-        mode = .answer(AnswerThread(state: self, question: question))
+    /// Opens a thread answering `question`, with the images and files attached to it.
+    func openAnswer(_ question: String, attachments: [AskAttachment] = []) {
+        mode = .answer(AnswerThread(state: self, question: question, attachments: attachments))
     }
 
     /// Leaving an answer returns to the list if that's where it was opened, otherwise to a
