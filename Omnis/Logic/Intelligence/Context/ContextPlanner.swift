@@ -8,12 +8,16 @@ struct ContextNeeds {
     var searchQuery: String?
     /// Links in the question, read directly.
     var links: [URL] = []
+    /// The user wants Omnis to do something in their apps, not just answer (computer use).
+    var action = false
 
     var usesWeb: Bool { searchQuery != nil || !links.isEmpty }
 }
 
 @Generable
 struct ContextChoice {
+    @Guide(description: "true if the user wants Omnis to do something on their Mac for them, in an app: open or use an app, click, type, send, create, change a setting. false if they only want an answer, text or advice")
+    var needsAction: Bool
     @Guide(description: "true if the answer is in something open on the user's screen right now (document, email, web page, code, error, form)")
     var needsScreen: Bool
     @Guide(description: "true if the answer needs current or specific facts from the internet: news, prices, weather, scores, schedules, recent releases, or details about a particular product, place, company or person")
@@ -28,10 +32,17 @@ struct ContextChoice {
 struct ContextPlanner {
     let resolver: ModelResolver
 
-    /// - Parameter previous: the thread's last question and what its answer used, so follow-ups
-    ///   like "and tomorrow?" keep looking at the same thing.
-    func plan(_ question: String, previous: AskTurn?, allowsScreen: Bool, allowsWeb: Bool) async -> ContextNeeds {
+    /// - Parameters:
+    ///   - previous: the thread's last question and what its answer used, so follow-ups like
+    ///     "and tomorrow?" keep looking at the same thing.
+    ///   - allowsActions: whether it may be computer use (Accessibility is granted, or can be).
+    func plan(_ question: String, previous: AskTurn?, allowsScreen: Bool, allowsWeb: Bool, allowsActions: Bool = true) async -> ContextNeeds {
         var needs = ContextNeeds()
+        // Plainly a request to do something: that's all it needs.
+        if allowsActions, Self.asksToAct(question) {
+            needs.action = true
+            return needs
+        }
         let screenUnsure = allowsScreen && ScreenRelevance.quickDecision(for: question) == .unsure
         needs.screen = allowsScreen && !screenUnsure
 
@@ -47,6 +58,9 @@ struct ContextPlanner {
         }
 
         guard screenUnsure || webUnsure, let choice = await ask(question, previous: previous) else { return needs }
+        if allowsActions, choice.needsAction {
+            return ContextNeeds(action: true)
+        }
         if screenUnsure { needs.screen = choice.needsScreen }
         if webUnsure, choice.needsWeb {
             let query = choice.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -56,6 +70,18 @@ struct ContextPlanner {
     }
 
     // MARK: - Wording
+
+    /// Requests that start by telling Omnis to do something in an app ("Open Notes…",
+    /// "Send Anna…", "Turn on dark mode"). Narrow on purpose: "change this sentence" or
+    /// "create a plan" want an answer, and the model decides anything less plain.
+    private static let actionWords = try? NSRegularExpression(
+        pattern: #"^\s*(?:(?:hey )?omnis,?\s+)?(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:open|launch|quit|click|press|tap|send|reply to|forward|mute|unmute|play|pause|archive|turn (?:on|off)|switch (?:on|off)|enable|disable|go to|navigate to|fill (?:in|out)|type|set (?:an?|my|the) (?:timer|alarm|reminder|wallpaper|volume|brightness)|create (?:an? )?(?:new )?(?:note|event|reminder|folder|file|document|tab|window|playlist|email|message)|new (?:note|tab|window|email|message|event|reminder)|close (?:the |this |that |all )?(?:tab|window|app))\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func asksToAct(_ question: String) -> Bool {
+        actionWords?.firstMatch(in: question, range: NSRange(question.startIndex..., in: question)) != nil
+    }
 
     /// Words that ask for something current or for a search. Matched as whole words.
     private static let webWords = try? NSRegularExpression(
@@ -113,6 +139,9 @@ struct ContextPlanner {
             "Is the new MacBook Pro worth it?" -> web, query "new MacBook Pro review"
             "What's the capital of Portugal?" -> neither
             "Give me ideas for a team offsite" -> neither
+            "Let Anna know I'm running late" -> action
+            "Put this week's dentist appointment in my calendar" -> action
+            "Help me word a reply to Anna" -> screen
             """)
         var prompt = "Message: \(question)"
         if let previous {

@@ -16,6 +16,8 @@ struct AskAttachment: Identifiable, Sendable {
     var image: CGImage?
     /// A file's contents, or the words recognized in an image.
     var text: String
+    /// What an image shows, written for models that can't see it (see `ScreenContextProvider.describe`).
+    var description: String?
 }
 
 enum AttachmentError: LocalizedError {
@@ -88,6 +90,9 @@ final class AttachmentTray {
 
     var isEmpty: Bool { items.isEmpty && loading == 0 }
     var isLoading: Bool { loading > 0 }
+
+    /// Asked when something's attached but nothing's typed.
+    static var defaultQuestion: String { String(localized: "Take a look at this.") }
 
     /// Opens the file picker above the surface and reads what's chosen.
     func pick() {

@@ -153,7 +153,7 @@ enum ScreenContextProvider {
 
     /// Text grouped into visual rows, top to bottom and left to right, so tables, sidebars and
     /// columns keep their shape instead of arriving as one jumbled list.
-    private static func recognizeText(in image: CGImage) async throws -> String {
+    static func recognizeText(in image: CGImage) async throws -> String {
         var request = RecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
