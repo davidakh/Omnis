@@ -11,6 +11,7 @@ struct AskBar: View {
     @State private var isMultiline = false
     @State private var width = AskBarLayout.minWidth
     @State private var textWidth: CGFloat = 0
+    @State private var voice = VoiceInput()
 
     private static let fieldFont = Font.system(size: 15)
     private static let fieldLineHeight = AttributedString.LineHeight.exact(points: 18)
@@ -29,7 +30,7 @@ struct AskBar: View {
 
     var body: some View {
         AskBarLayout(isMultiline: isMultiline, width: width, displayWidth: displayWidth) {
-            TextField("Ask anything", text: $state.text, axis: .vertical)
+            TextField("Ask anything", text: $state.text, prompt: Text(placeholder), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(Self.fieldFont)
                 .environment(\.lineHeight, Self.fieldLineHeight)
@@ -37,17 +38,41 @@ struct AskBar: View {
                 .lineLimit(1...10)
                 .focused($fieldFocused)
                 .onSubmit(send)
-            MoreMenu(state: state, showsQuit: true)
+            SurfaceButton(voice.isActive ? "mic.fill" : "mic", style: voice.isActive ? .prominent : .standard) {
+                toggleVoice()
+            }
             SurfaceButton("list.bullet") { state.showConversations() }
             SurfaceButton("arrow.up", style: .prominent) { send() }
         }
         // Only the vertical padding changes, so the bar keeps its width as the text wraps.
-        .padding(.horizontal, Self.horizontalPadding)
-        .padding(.vertical, isMultiline ? 20 : 18)
+        .padding(.vertical, Self.horizontalPadding)
+        .padding(.horizontal, isMultiline ? 20 : 18)
         .background(alignment: .topLeading) { lineProbe }
         .onAppear {
             surface?.makeKey?()
             fieldFocused = true
+        }
+        .onDisappear { Task { await voice.stop() } }
+    }
+
+    private var placeholder: String {
+        if let failure = voice.failure { return failure }
+        switch voice.phase {
+        case .idle: return String(localized: "Ask anything")
+        case .preparing: return String(localized: "Getting ready…")
+        case .listening: return String(localized: "Listening…")
+        }
+    }
+
+    /// Starts dictating into the field, after whatever is already typed, or stops.
+    private func toggleVoice() {
+        if voice.isActive {
+            Task { await voice.stop() }
+            return
+        }
+        let typed = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        voice.start { transcript in
+            state.text = typed.isEmpty ? transcript : typed + " " + transcript
         }
     }
 
@@ -78,6 +103,14 @@ struct AskBar: View {
     }
 
     private func send() {
+        // Sending mid-dictation waits for the last words before asking.
+        if voice.isActive {
+            Task {
+                await voice.stop()
+                send()
+            }
+            return
+        }
         guard !isEmpty else { return }
         let question = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
         state.text = ""
@@ -85,7 +118,7 @@ struct AskBar: View {
     }
 }
 
-/// Lays out [field, ellipsis, list, send] either in one row or with the field above the buttons.
+/// Lays out [field, mic, list, send] either in one row or with the field above the buttons.
 /// One custom layout (rather than switching stacks) keeps the text field's identity and focus.
 private struct AskBarLayout: Layout {
     var isMultiline: Bool
@@ -121,12 +154,12 @@ private struct AskBarLayout: Layout {
         let bounds = reported.insetBy(dx: (reported.width - displayWidth) / 2, dy: 0)
         let field = fieldSize(subviews, width: displayWidth)
         let button = ProposedViewSize(width: Self.buttonSize, height: Self.buttonSize)
-        let (ellipsis, list, send) = (subviews[1], subviews[2], subviews[3])
+        let (mic, list, send) = (subviews[1], subviews[2], subviews[3])
 
         if isMultiline {
             subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(field))
             let rowY = bounds.maxY - Self.buttonSize / 2
-            ellipsis.place(at: CGPoint(x: bounds.minX, y: rowY), anchor: .leading, proposal: button)
+            mic.place(at: CGPoint(x: bounds.minX, y: rowY), anchor: .leading, proposal: button)
             send.place(at: CGPoint(x: bounds.maxX, y: rowY), anchor: .trailing, proposal: button)
             list.place(
                 at: CGPoint(x: bounds.maxX - Self.buttonSize - Self.multilineSpacing, y: rowY),
@@ -137,7 +170,7 @@ private struct AskBarLayout: Layout {
             let step = Self.buttonSize + Self.rowSpacing
             send.place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: button)
             list.place(at: CGPoint(x: bounds.maxX - step, y: bounds.midY), anchor: .trailing, proposal: button)
-            ellipsis.place(at: CGPoint(x: bounds.maxX - step * 2, y: bounds.midY), anchor: .trailing, proposal: button)
+            mic.place(at: CGPoint(x: bounds.maxX - step * 2, y: bounds.midY), anchor: .trailing, proposal: button)
         }
     }
 

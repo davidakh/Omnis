@@ -1,16 +1,12 @@
 import SwiftUI
 
-/// 340×400: the saved chats, research or scheduled list scrolling behind its two toolbars,
-/// with a tab bar between them. Also the sidebar beside an open chat (see `ChatSplitView`):
-/// narrower, without the back button, and with just the tab bar along the bottom.
+/// 340×400: the saved chats scrolling behind its two toolbars. Also the sidebar beside an
+/// open chat (see `ChatSplitView`): narrower, without the back button or bottom toolbar.
 struct ConversationsScreen: View {
     let state: AppState
     var isSidebar = false
 
-    /// The tab bar's margin from the sidebar's sides and bottom.
-    static let sidebarTabInset: CGFloat = 8
-    /// The 216 pt tab bar with `sidebarTabInset` either side.
-    static let sidebarWidth: CGFloat = 216 + sidebarTabInset * 2
+    static let sidebarWidth: CGFloat = 232
 
     var body: some View {
         ZStack {
@@ -56,7 +52,8 @@ struct ConversationsScreen: View {
                     .transition(.blurReplace)
             }
         }
-        .padding(20)
+        .padding(.vertical, 20)
+        .padding(.horizontal, isSidebar ? 8 : 20)
         .animation(SurfaceMotion.content, value: state.isFiltering)
     }
 
@@ -64,29 +61,10 @@ struct ConversationsScreen: View {
     /// search yet.
     private var listActionsEnabled: Bool { state.chatsTab == .conversations }
 
-    private var tabBar: some View {
-        SurfaceTabBar(
-            tabs: [
-                .init(value: .conversations, title: "Chats", symbol: "bubble.left.and.bubble.right"),
-                .init(value: .research, title: "Research", symbol: "brain.filled.head.profile"),
-                .init(value: .scheduled, title: "Scheduled", symbol: "clock")
-            ],
-            selection: Bindable(state).chatsTab
-        )
-    }
-
+    /// The sidebar has no bottom toolbar; selecting and filtering are in the full list.
     @ViewBuilder
     private var standardToolbar: some View {
-        if isSidebar {
-            // Just the tabs, in a row their own height, reaching past the toolbars' 20 pt
-            // padding so they sit `sidebarTabInset` from the sides and bottom. Selecting and
-            // filtering are in the full list.
-            tabBar
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .padding(.horizontal, Self.sidebarTabInset - 20)
-                .padding(.bottom, Self.sidebarTabInset - 20)
-        } else {
+        if !isSidebar {
             fullToolbar
         }
     }
@@ -108,10 +86,6 @@ struct ConversationsScreen: View {
                     .frame(height: 32)
                     .glassEffect(.clear, in: Capsule())
                     .transition(.blurReplace)
-            } else {
-                tabBar
-                    .zIndex(1)  // the lifted pill floats above the neighbouring buttons
-                .transition(.blurReplace)
             }
             Spacer(minLength: 0)
             if state.isSelecting {
@@ -126,7 +100,6 @@ struct ConversationsScreen: View {
                     .transition(.blurReplace)
             }
         }
-        // The 52 pt tab bar overflows the 32 pt toolbar row, centered on it.
         .frame(height: 32)
         .animation(SurfaceMotion.content, value: state.isSelecting)
         .animation(.smooth(duration: 0.2), value: state.selection.count)
