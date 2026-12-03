@@ -67,6 +67,9 @@ final class ChatTurn {
     var question: String
     var answer: String
     var askedAt: Date
+    /// What the answer was based on (screen, web, attachments), so a reopened chat's
+    /// follow-ups still know it. Empty when it was answered from the conversation alone.
+    var note: String = ""
     var chat: Chat?
 
     init(order: Int, question: String, answer: String, askedAt: Date = .now) {

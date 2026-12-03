@@ -45,7 +45,7 @@ final class ChatStore {
     /// Adds one question / answer turn to a chat, creating the chat on its first turn.
     /// Returns the chat's id so follow-ups land in the same chat.
     @discardableResult
-    func recordTurn(chatID: UUID?, question: String, answer: String) -> UUID {
+    func recordTurn(chatID: UUID?, question: String, answer: String, note: String = "") -> UUID {
         let chat: Chat
         if let chatID, let existing = self.chat(withID: chatID) {
             chat = existing
@@ -54,6 +54,7 @@ final class ChatStore {
             context.insert(chat)
         }
         let turn = ChatTurn(order: chat.turns.count, question: question, answer: answer)
+        turn.note = note
         turn.chat = chat
         context.insert(turn)
         chat.updatedAt = .now
