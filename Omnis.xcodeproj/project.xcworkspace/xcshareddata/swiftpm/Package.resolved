@@ -1,15 +1,6 @@
 {
-  "originHash" : "13423887bc26e388456a4f1fd6c1b3d29d74030d8b1ebbfb1943cbe8f72131e3",
+  "originHash" : "e9e1e3512a891ccd83019022726f870a3f76e98d2652d96209d7edbd54be0a39",
   "pins" : [
-    {
-      "identity" : "mlx-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/PrismML-Eng/mlx-swift",
-      "state" : {
-        "branch" : "prism",
-        "revision" : "2a673fa8324ca9900f37445db1f66f4400e4af15"
-      }
-    },
     {
       "identity" : "swift-numerics",
       "kind" : "remoteSourceControl",

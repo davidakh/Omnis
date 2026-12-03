@@ -9,52 +9,76 @@ struct ConversationMemory: Equatable {
     var coveredTurns = 0
 }
 
-/// Folds older turns into a running summary once a thread outgrows what's worth sending in
-/// full, keeping the latest few turns word for word.
+/// Decides which earlier turns an answer carries word for word, and folds the rest into a
+/// running summary. Summaries are written after an answer, in the background, never while
+/// someone waits for one; turns not summarized yet still reach the answer, shortened.
 struct ConversationSummarizer {
     let resolver: ModelResolver
 
-    /// Latest turns always sent in full: fewer for a downloaded model, which reads every one
-    /// before its first word.
-    static func recentTurns(for model: ResolvedModel) -> Int {
-        model.provider == .local ? 2 : 3
+    /// Share of the answer budget the turns sent word for word may use.
+    private static let historyShare = 0.35
+    /// Share for turns that fell out of that window but aren't summarized yet.
+    private static let digestShare = 0.10
+    /// How many such turns pile up before they're summarized, so it isn't after every answer.
+    private static let batch = 3
+    /// How much of each earlier answer a downloaded model keeps.
+    static let localAnswerLength = 700
+
+    /// The turns the summary doesn't cover, split into the latest ones that fit the history
+    /// budget (always at least the last) and the older ones before them.
+    static func window(_ pending: [AskTurn], model: ResolvedModel) -> (older: [AskTurn], recent: [AskTurn]) {
+        let budget = Double(model.answerBudget) * historyShare
+        var used = 0.0
+        var count = 0
+        for turn in pending.reversed() {
+            let tokens = Double(tokens(of: turn, model: model))
+            if count > 0, used + tokens > budget { break }
+            used += tokens
+            count += 1
+        }
+        return (Array(pending.dropLast(count)), Array(pending.suffix(count)))
     }
 
-    /// Turns a thread may carry in full before the older ones are summarized, so a summary
-    /// is written every few turns rather than on every question.
-    static func maximumTurns(for model: ResolvedModel) -> Int {
-        recentTurns(for: model) + 3
+    /// Tokens a turn takes when sent word for word.
+    static func tokens(of turn: AskTurn, model: ResolvedModel) -> Int {
+        let answer = model.provider == .local ? String(turn.answer.prefix(localAnswerLength)) : turn.answer
+        return model.estimatedTokens(turn.question) + model.estimatedTokens(answer) + model.estimatedTokens(turn.note)
     }
 
-    /// Share of the answer budget the full turns may use before the older ones are summarized.
-    private static let historyShare = 0.30
-
-    /// Whether `pending` (the turns the summary doesn't cover yet) should be folded in now:
-    /// there are too many of them, or they take too much of the budget.
-    static func needsSummary(_ pending: [AskTurn], model: ResolvedModel) -> Bool {
-        guard pending.count > recentTurns(for: model) else { return false }
-        if pending.count > maximumTurns(for: model) { return true }
-        let tokens = pending.reduce(0) { $0 + model.estimatedTokens($1.question) + model.estimatedTokens($1.answer) }
-        return Double(tokens) > Double(model.answerBudget) * historyShare
+    /// Turns outside the window, cut to their opening lines, for an answer that comes before
+    /// their summary does. Empty when there are none.
+    static func digest(_ older: [AskTurn], model: ResolvedModel) -> String {
+        guard !older.isEmpty else { return "" }
+        let characters = Int(Double(model.answerBudget) * digestShare * model.charactersPerToken)
+        let perTurn = max(160, characters / older.count)
+        return older.suffix(max(1, characters / 160)).map { turn in
+            let line = "User: \(turn.question)\nOmnis: \(turn.answer)"
+            return line.count > perTurn ? String(line.prefix(perTurn)) + "…" : line
+        }
+        .joined(separator: "\n")
     }
 
-    /// The memory with every pending turn but the latest few folded into its summary, or nil
-    /// if no model could write one (the turns are then tried again on the next question).
-    func fold(_ pending: [AskTurn], into memory: ConversationMemory, model: ResolvedModel) async -> ConversationMemory? {
-        let folding = Array(pending.dropLast(Self.recentTurns(for: model)))
-        guard !folding.isEmpty else { return nil }
-        var summary = try? await summarize(folding, after: memory.summary, model: model)
-        // The chosen model can fail (network, quota); Apple's on-device model is always close.
-        if summary == nil, !model.isOnDevice, let onDevice = try? resolver.onDevice() {
-            summary = try? await summarize(folding, after: memory.summary, model: onDevice)
+    /// The memory with every turn outside the window folded into its summary, once enough
+    /// have piled up; nil when it's not time yet, or no model could write one (they're tried
+    /// again after the next answer).
+    func refresh(_ history: [AskTurn], memory: ConversationMemory, model: ResolvedModel) async -> ConversationMemory? {
+        let pending = Array(history.dropFirst(memory.coveredTurns))
+        let older = Self.window(pending, model: model).older
+        guard older.count >= Self.batch else { return nil }
+        // A downloaded model's GPU is left free for the next question; Apple's on-device
+        // model runs on the Neural Engine.
+        let writer = model.provider == .local ? (try? resolver.onDevice()) ?? model : model
+        var summary = try? await summarize(older, after: memory.summary, model: writer)
+        if summary == nil, !writer.isOnDevice, let onDevice = try? resolver.onDevice() {
+            summary = try? await summarize(older, after: memory.summary, model: onDevice)
         }
         guard let summary, !summary.isEmpty else { return nil }
-        return ConversationMemory(summary: summary, coveredTurns: memory.coveredTurns + folding.count)
+        return ConversationMemory(summary: summary, coveredTurns: memory.coveredTurns + older.count)
     }
 
     private func summarize(_ turns: [AskTurn], after previous: String, model: ResolvedModel) async throws -> String {
         // About a tenth of what an answer reads, within reason.
-        let targetTokens = min(600, max(200, model.answerBudget / 10))
+        let targetTokens = min(700, max(250, model.answerBudget / 10))
         let words = targetTokens * 3 / 4
 
         // Summaries aren't answers: they get the model's whole budget. Each turn gets an even
@@ -62,18 +86,20 @@ struct ConversationSummarizer {
         let available = Int(Double(model.promptBudget - targetTokens - 400) * model.charactersPerToken) - previous.count
         let perTurn = max(400, available / max(1, turns.count))
         let transcript = turns.map { turn in
-            let question = String(turn.question.prefix(perTurn / 3))
-            let answer = turn.answer.prefix(perTurn - question.count)
-            return "User: \(question)\nOmnis: \(answer)\(answer.count < turn.answer.count ? "…" : "")"
+            var entry = "User: \(turn.question.prefix(perTurn / 4))"
+            if !turn.note.isEmpty { entry += "\n(Based on: \(turn.note.prefix(perTurn / 4)))" }
+            let answer = turn.answer.prefix(max(200, perTurn - entry.count))
+            return entry + "\nOmnis: \(answer)\(answer.count < turn.answer.count ? "…" : "")"
         }
         .joined(separator: "\n\n")
 
         let session = LanguageModelSession(model: model.model, instructions: """
             You keep the memory of a conversation between a user and Omnis, their assistant. \
             Write one summary that lets Omnis continue the conversation without the original \
-            messages: what the user asked and wants, facts, names, numbers, decisions and \
-            preferences they gave, what Omnis answered or recommended, and anything left open. \
-            Keep specifics; drop pleasantries. Plain prose or a short list, at most \(words) words.
+            messages: what the user asked and wants, facts, names, numbers, dates, decisions and \
+            preferences they gave, what was on their screen or in their files, what Omnis \
+            answered or recommended, and anything left open. Keep every specific; drop \
+            pleasantries. Plain prose or a short list, at most \(words) words.
             """)
         var prompt = ""
         if !previous.isEmpty {
